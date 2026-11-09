@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "description": "Online Questions (Cloudflare Worker + KV backend)",
+  "scripts": {
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.149.0"
+  }
+}

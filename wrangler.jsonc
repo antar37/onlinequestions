@@ -8,6 +8,14 @@
     {
       "pattern": "preguntas.icv.mx",
       "custom_domain": true
+    },
+    {
+      "pattern": "ibacpreguntas.com",
+      "custom_domain": true
+    },
+    {
+      "pattern": "www.ibacpreguntas.com",
+      "custom_domain": true
     }
   ],
   "kv_namespaces": [
