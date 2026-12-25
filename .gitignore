@@ -1,20 +1,9 @@
-# Ignore room data and events
+# Room data from the old PHP version
 rooms/
 events/
 
-# Ignore system files
-.DS_Store
-Thumbs.db
-*.swp
-*.swo
-*~
-
-# Ignore IDE files
-.vscode/
-.idea/
-*.sublime-project
-*.sublime-workspace
-
-# Ignore Cloudflare local development state
+node_modules/
 .wrangler/
-
+.dev.vars
+.DS_Store
+*.log

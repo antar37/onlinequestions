@@ -42,7 +42,7 @@ jobs:
           node-version: 22
           cache: npm
 
-      - run: npm install
+      - run: npm ci
         if: >-
           github.event_name != 'pull_request' &&
           steps.creds.outputs.ready == 'true'
