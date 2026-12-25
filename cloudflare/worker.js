@@ -257,10 +257,8 @@ function fromBase64Url(value) {
 }
 
 async function hashPassword(password, saltBytes = null) {
-  // Cloudflare Workers do not run PHP's password_hash(), and high-iteration
-  // PBKDF2 can exceed the CPU budget on the free/standard Worker runtime.
-  // This salted SHA-256 hash preserves admin-password behavior for the Worker
-  // port while keeping the original PHP version untouched.
+  // A slow hash such as PBKDF2 can exceed the Worker CPU limit, so guessing is
+  // held back by the limit on wrong passwords instead.
   const salt = saltBytes || crypto.getRandomValues(new Uint8Array(16));
   const saltString = base64Url(salt);
   return {
