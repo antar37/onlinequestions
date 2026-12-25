@@ -24,7 +24,8 @@ This repo also preserves a Cloudflare-compatible port in `cloudflare/worker.js`.
 The PHP app remains intact; the Worker version is a separate implementation that uses:
 
 - Cloudflare Workers for the backend and HTML UI
-- Cloudflare KV for room/question storage
+- A Durable Object per room, so questions and votes are saved one at a time
+- Cloudflare KV only to read rooms created before the Durable Object
 - HttpOnly cookies for anonymous users and remembered admin sessions
 
 Live Worker deployment:
@@ -37,7 +38,7 @@ Deploy/update it with:
 npx wrangler deploy
 ```
 
-The Worker uses the KV namespace configured in `wrangler.jsonc` as `ONLINEQUESTIONS_ROOMS`.
+The Worker still reads older rooms from the KV namespace configured in `wrangler.jsonc` as `ONLINEQUESTIONS_ROOMS`.
 
 ## Installation on DreamHost
 

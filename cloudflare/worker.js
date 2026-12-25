@@ -2,6 +2,10 @@ const ROOM_TTL_SECONDS = 60 * 60 * 24 * 180;
 const ADMIN_REMEMBER_SECONDS = 60 * 60 * 24 * 30;
 const encoder = new TextEncoder();
 
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 10;
+const CHUNK_CHARS = 400_000;
+
 export default {
   async fetch(request, env) {
     try {
@@ -12,30 +16,137 @@ export default {
         return new Response(null, { headers: corsHeaders() });
       }
 
-      if (pathname === '/api/create' && request.method === 'POST') return createRoom(request, env);
-      if (pathname === '/api/room' && request.method === 'GET') return roomJson(request, env);
-      if (pathname === '/api/question' && request.method === 'POST') return addQuestion(request, env);
-      if (pathname === '/api/vote' && request.method === 'POST') return voteQuestion(request, env);
-      if (pathname === '/api/admin/login' && request.method === 'POST') return adminLogin(request, env);
-      if (pathname === '/api/admin/action' && request.method === 'POST') return adminAction(request, env);
-
-      if (pathname.startsWith('/room/')) {
-        const roomId = sanitizeRoomId(decodeURIComponent(pathname.slice('/room/'.length)));
-        return renderRoom(request, env, roomId);
+      if (request.method === 'POST' && POST_ROUTES[pathname]) {
+        const input = await parseJson(request);
+        let roomId = sanitizeRoomId(input && input.room_id);
+        if (!roomId && pathname === '/api/create') roomId = randomId('', 4);
+        return sendToRoom(env, roomId, new Request(request.url, {
+          method: 'POST',
+          headers: request.headers,
+          body: JSON.stringify({ ...input, room_id: roomId }),
+        }));
       }
 
-      if (pathname === '/') {
-        const roomId = url.searchParams.get('room');
-        if (roomId) return renderRoom(request, env, sanitizeRoomId(roomId));
-        return htmlResponse(renderHome(request));
+      if (pathname === '/api/room' && request.method === 'GET') return sendToRoom(env, roomIdFor(url, pathname), request);
+      if (pathname.startsWith('/room/') || (pathname === '/' && url.searchParams.get('room'))) {
+        return sendToRoom(env, roomIdFor(url, pathname), request);
       }
 
-      return htmlResponse(renderNotFound(), 404);
+      if (pathname === '/') return htmlResponse(renderHome(request));
+
+      return htmlResponse(renderNotFound(request), 404);
     } catch (error) {
-      return json({ success: false, error: 'Server error', detail: String(error && error.message ? error.message : error) }, 500);
+      console.error(error);
+      return json({ success: false, error: 'Server error' }, 500);
     }
   }
 };
+
+const POST_ROUTES = {
+  '/api/create': createRoom,
+  '/api/question': addQuestion,
+  '/api/vote': voteQuestion,
+  '/api/admin/login': adminLogin,
+  '/api/admin/action': adminAction,
+};
+
+function roomIdFor(url, pathname) {
+  if (pathname.startsWith('/room/')) return sanitizeRoomId(decodeURIComponent(pathname.slice('/room/'.length)));
+  return sanitizeRoomId(url.searchParams.get('room_id') || url.searchParams.get('room') || '');
+}
+
+function sendToRoom(env, roomId, request) {
+  return env.ROOMS.get(env.ROOMS.idFromName(roomId || '-')).fetch(request);
+}
+
+/**
+ * One instance per room. Requests that change a room run one at a time, so
+ * questions and votes that arrive together cannot overwrite each other.
+ * Rooms created before this class existed are copied from KV on first use.
+ */
+export class Room {
+  constructor(state, env) {
+    this.storage = state.storage;
+    this.kv = env.ONLINEQUESTIONS_ROOMS;
+    this.room = undefined;
+    this.queue = Promise.resolve();
+  }
+
+  fetch(request) {
+    const run = this.queue.then(() => this.handle(request));
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  async handle(request) {
+    try {
+      const url = new URL(request.url);
+      const pathname = url.pathname.replace(/\/+$/, '') || '/';
+      if (request.method === 'POST') return await POST_ROUTES[pathname](request, this);
+      const roomId = roomIdFor(url, pathname);
+      if (pathname === '/api/room') return await roomJson(request, this, roomId);
+      return await renderRoom(request, this, roomId);
+    } catch (error) {
+      console.error(error);
+      this.room = undefined;
+      return json({ success: false, error: 'Server error' }, 500);
+    }
+  }
+
+  async load(roomId) {
+    if (!roomId) return null;
+    if (this.room === undefined) this.room = (await this.read()) || (await this.kv.get(kvKey(roomId), { type: 'json' }));
+    if (this.room && this.room.expiresAt && this.room.expiresAt < Date.now()) {
+      await this.kv.delete(kvKey(roomId));
+      await this.storage.deleteAll();
+      this.room = null;
+    }
+    // A copy, so a handler that fails halfway never leaves unsaved changes in memory.
+    return this.room ? structuredClone(this.room) : null;
+  }
+
+  // Stored in pieces because a single stored value is limited to 2 MB.
+  async read() {
+    const count = await this.storage.get('chunks');
+    if (!count) return null;
+    const parts = [];
+    for (let i = 0; i < count; i++) parts.push(await this.storage.get(`room:${i}`));
+    return JSON.parse(parts.join(''));
+  }
+
+  async save(room) {
+    const text = JSON.stringify(room);
+    const count = Math.ceil(text.length / CHUNK_CHARS);
+    const entries = { chunks: count };
+    for (let i = 0; i < count; i++) entries[`room:${i}`] = text.slice(i * CHUNK_CHARS, (i + 1) * CHUNK_CHARS);
+    await this.storage.put(entries);
+    await this.storage.setAlarm(room.expiresAt || Date.now() + ROOM_TTL_SECONDS * 1000);
+    this.room = structuredClone(room);
+  }
+
+  async alarm() {
+    await this.storage.deleteAll();
+    this.room = undefined;
+  }
+
+  async loginBlocked(ip) {
+    const record = await this.storage.get(`login:${ip}`);
+    return !!record && record.until > Date.now() && record.count >= LOGIN_MAX_FAILURES;
+  }
+
+  async loginFailed(ip) {
+    const record = await this.storage.get(`login:${ip}`);
+    const active = record && record.until > Date.now();
+    await this.storage.put(`login:${ip}`, {
+      count: active ? record.count + 1 : 1,
+      until: active ? record.until : Date.now() + LOGIN_WINDOW_MS,
+    });
+  }
+
+  async loginSucceeded(ip) {
+    await this.storage.delete(`login:${ip}`);
+  }
+}
 
 function corsHeaders() {
   return {
@@ -89,25 +200,18 @@ function kvKey(roomId) {
   return `room:${roomId}`;
 }
 
-async function loadRoom(env, roomId) {
-  if (!roomId) return null;
-  const data = await env.ONLINEQUESTIONS_ROOMS.get(kvKey(roomId), { type: 'json' });
+async function loadRoom(store, roomId) {
+  const data = await store.load(roomId);
   if (!data) return null;
-  if (data.expiresAt && data.expiresAt < Date.now()) {
-    await env.ONLINEQUESTIONS_ROOMS.delete(kvKey(roomId));
-    return null;
-  }
   data.questions ||= [];
   data.votes ||= {};
   data.adminTokens ||= [];
   return data;
 }
 
-async function saveRoom(env, room) {
+async function saveRoom(store, room) {
   room.updatedAt = Date.now();
-  await env.ONLINEQUESTIONS_ROOMS.put(kvKey(room.id), JSON.stringify(room), {
-    expirationTtl: ROOM_TTL_SECONDS,
-  });
+  await store.save(room);
 }
 
 function getCookies(request) {
@@ -242,7 +346,7 @@ function getOrCreateUserCookie(request) {
   return { userId, setCookie: cookieString('oq_user', userId, ROOM_TTL_SECONDS, true) };
 }
 
-async function createRoom(request, env) {
+async function createRoom(request, store) {
   const input = await parseJson(request);
   const name = String(input.room_name || '').trim().slice(0, 120);
   if (!name) return json({ success: false, error: 'Room name is required' }, 400);
@@ -250,7 +354,7 @@ async function createRoom(request, env) {
   let id = sanitizeRoomId(input.room_id || '');
   if (!id) id = randomId('', 4);
   if (id.length < 3) return json({ success: false, error: 'Room ID must be at least 3 characters' }, 400);
-  if (await loadRoom(env, id)) return json({ success: false, error: 'Room ID already exists' }, 409);
+  if (await loadRoom(store, id)) return json({ success: false, error: 'Room ID already exists' }, 409);
 
   const password = String(input.password || '').trim();
   const now = Date.now();
@@ -267,35 +371,32 @@ async function createRoom(request, env) {
   if (password) {
     room.passwordHash = await hashPassword(password);
     const token = await grantAdmin(room);
-    await saveRoom(env, room);
+    await saveRoom(store, room);
     const cookieName = await adminCookieName(id);
     return json({ success: true, room_id: id, url: `/room/${id}` }, 200, {
       'Set-Cookie': cookieString(cookieName, token, ADMIN_REMEMBER_SECONDS, true),
     });
   }
 
-  await saveRoom(env, room);
+  await saveRoom(store, room);
   return json({ success: true, room_id: id, url: `/room/${id}` });
 }
 
-async function roomJson(request, env) {
-  const url = new URL(request.url);
-  const roomId = sanitizeRoomId(url.searchParams.get('room_id') || url.searchParams.get('room') || '');
-  const room = await loadRoom(env, roomId);
+async function roomJson(request, store, roomId) {
+  const room = await loadRoom(store, roomId);
   if (!room) return json({ success: false, error: 'Room not found' }, 404);
   const { userId, setCookie } = getOrCreateUserCookie(request);
   const admin = await isAdmin(request, room);
-  await saveRoom(env, room);
   const headers = setCookie ? { 'Set-Cookie': setCookie } : {};
   return json({ success: true, room: publicRoom(room, userId, admin) }, 200, headers);
 }
 
-async function addQuestion(request, env) {
+async function addQuestion(request, store) {
   const input = await parseJson(request);
   const roomId = sanitizeRoomId(input.room_id || '');
   const questionText = String(input.question || '').trim().slice(0, 2000);
   if (!questionText) return json({ success: false, error: 'Question is required' }, 400);
-  const room = await loadRoom(env, roomId);
+  const room = await loadRoom(store, roomId);
   if (!room) return json({ success: false, error: 'Room not found' }, 404);
   const question = {
     id: randomId('', 8),
@@ -306,16 +407,16 @@ async function addQuestion(request, env) {
     border_color: null,
   };
   room.questions.push(question);
-  await saveRoom(env, room);
+  await saveRoom(store, room);
   return json({ success: true, question });
 }
 
-async function voteQuestion(request, env) {
+async function voteQuestion(request, store) {
   const input = await parseJson(request);
   const roomId = sanitizeRoomId(input.room_id || '');
   const questionId = String(input.question_id || '');
   const voteType = input.vote_type === 'downvote' ? 'downvote' : 'upvote';
-  const room = await loadRoom(env, roomId);
+  const room = await loadRoom(store, roomId);
   if (!room) return json({ success: false, error: 'Room not found' }, 404);
   const question = room.questions.find((q) => q.id === questionId);
   if (!question) return json({ success: false, error: 'Question not found' }, 404);
@@ -334,30 +435,36 @@ async function voteQuestion(request, env) {
     return total + (vote === 'upvote' ? 1 : -1);
   }, 0);
 
-  await saveRoom(env, room);
+  await saveRoom(store, room);
   const headers = setCookie ? { 'Set-Cookie': setCookie } : {};
   return json({ success: true, question, user_vote: room.votes[key] || null }, 200, headers);
 }
 
-async function adminLogin(request, env) {
+async function adminLogin(request, store) {
   const input = await parseJson(request);
   const roomId = sanitizeRoomId(input.room_id || '');
   const password = String(input.password || '');
-  const room = await loadRoom(env, roomId);
+  const room = await loadRoom(store, roomId);
   if (!room || !room.passwordHash) return json({ success: false, error: 'Room not found or has no admin password' }, 404);
-  if (!(await verifyPassword(password, room.passwordHash))) return json({ success: false, error: 'Invalid password' }, 401);
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  if (await store.loginBlocked(ip)) return json({ success: false, error: 'Too many attempts. Try again in 15 minutes.' }, 429);
+  if (!(await verifyPassword(password, room.passwordHash))) {
+    await store.loginFailed(ip);
+    return json({ success: false, error: 'Invalid password' }, 401);
+  }
+  await store.loginSucceeded(ip);
   const token = await grantAdmin(room);
-  await saveRoom(env, room);
+  await saveRoom(store, room);
   const cookieName = await adminCookieName(room.id);
   return json({ success: true, room_id: room.id, url: `/room/${room.id}` }, 200, {
     'Set-Cookie': cookieString(cookieName, token, ADMIN_REMEMBER_SECONDS, true),
   });
 }
 
-async function adminAction(request, env) {
+async function adminAction(request, store) {
   const input = await parseJson(request);
   const roomId = sanitizeRoomId(input.room_id || '');
-  const room = await loadRoom(env, roomId);
+  const room = await loadRoom(store, roomId);
   if (!room) return json({ success: false, error: 'Room not found' }, 404);
   if (!(await isAdmin(request, room))) return json({ success: false, error: 'Admin authentication required' }, 401);
 
@@ -381,16 +488,15 @@ async function adminAction(request, env) {
     return json({ success: false, error: 'Invalid action' }, 400);
   }
 
-  await saveRoom(env, room);
+  await saveRoom(store, room);
   return json({ success: true });
 }
 
-async function renderRoom(request, env, roomId) {
-  const room = await loadRoom(env, roomId);
+async function renderRoom(request, store, roomId) {
+  const room = await loadRoom(store, roomId);
   if (!room) return htmlResponse(renderNotFound(request, translate(getLang(request), 'roomNotFound', { roomId: escapeHtml(roomId) })), 404);
   const { userId, setCookie } = getOrCreateUserCookie(request);
   const admin = await isAdmin(request, room);
-  await saveRoom(env, room);
   const data = publicRoom(room, userId, admin);
   return htmlResponse(roomHtml(request, data), 200, setCookie ? { 'Set-Cookie': setCookie } : {});
 }
